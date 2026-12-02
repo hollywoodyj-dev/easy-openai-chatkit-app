@@ -2,10 +2,24 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { computePhase4SoftOrientation } from "@/lib/phase4-soft-orientation";
 import { resolveChatUserId } from "@/lib/chat-identity";
+import { resolveKeepHistoryAccess } from "@/lib/wisewave-v2-keep-history-guard";
+import { KEEP_HISTORY_UNTRUSTED } from "@/lib/wisewave-v2-keep-read";
 import { detectContinuityPatternFamily } from "@/lib/wisewave-continuity-family";
 import { applyContinuityAnchorSemanticWeightV2 } from "@/lib/wisewave-anchor-semantic-weight-v2";
+import { hardenChatTurnHttpBody } from "@/lib/wisewave-chat-turn-response";
+import {
+  applyDurableInsightC1ContinuityInsight,
+  isDurableInsightC1Enabled,
+} from "@/lib/wisewave-durable-insight-c1";
 
 export const dynamic = "force-dynamic";
+
+function continuityResponse(body: object, init?: ResponseInit) {
+  return NextResponse.json(
+    hardenChatTurnHttpBody(body as Record<string, unknown>),
+    init,
+  );
+}
 
 function hasCjkContent(text: string): boolean {
   return /[\u4E00-\u9FFF]/.test(text);
@@ -36,6 +50,10 @@ export async function GET(request: Request) {
       reason: "session_id_required",
     });
     return NextResponse.json({ insight: null });
+  }
+
+  if ((await resolveKeepHistoryAccess(request, sessionId)) === "deny") {
+    return NextResponse.json({ error: KEEP_HISTORY_UNTRUSTED }, { status: 401 });
   }
 
   const conversation = await prisma.conversation.findFirst({
@@ -108,7 +126,7 @@ export async function GET(request: Request) {
       hasInsight: false,
       reason: "none_found",
     });
-    return NextResponse.json({
+    return continuityResponse({
       active_inner_thread_id: activeThread.id,
       phase_4: {
         thread_legibility: phase4Orientation.thread_legibility,
@@ -149,7 +167,17 @@ export async function GET(request: Request) {
     { responseLang: continuityReadLang }
   );
 
-  return NextResponse.json({
+  const builtInsight = {
+    id: latest.id,
+    core_pattern: latest.corePattern,
+    continuity_text: continuityV2.text,
+    continuity_key: detectContinuityPatternFamily(latest.corePattern),
+    created_at: latest.createdAt.toISOString(),
+  };
+  // Tree NARROW C1: ordinary clients get no extraction-derived continuity payload.
+  const c1Continuity = applyDurableInsightC1ContinuityInsight(builtInsight);
+
+  return continuityResponse({
     active_inner_thread_id: activeThread.id,
     phase_4: {
       thread_legibility: phase4Orientation.thread_legibility,
@@ -159,12 +187,9 @@ export async function GET(request: Request) {
     debug_phase_4_suppressed_reason: phase4Orientation.debug_phase_4_suppressed_reason,
     debug_phase_4_cleared_on_reset: phase4Orientation.debug_phase_4_cleared_on_reset,
     debug_anchor_semantic_weight_v2_read: continuityV2.debug_anchor_semantic_weight_v2,
-    insight: {
-      id: latest.id,
-      core_pattern: latest.corePattern,
-      continuity_text: continuityV2.text,
-      continuity_key: detectContinuityPatternFamily(latest.corePattern),
-      created_at: latest.createdAt.toISOString(),
-    },
+    insight: c1Continuity.insight,
+    ...(isDurableInsightC1Enabled()
+      ? { debug_durable_insight_c1: c1Continuity.trace }
+      : {}),
   });
 }

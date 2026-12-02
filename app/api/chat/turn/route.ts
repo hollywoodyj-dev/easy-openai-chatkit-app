@@ -1,11 +1,12 @@
 import { NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { computePhase4SoftOrientation } from "@/lib/phase4-soft-orientation";
 import {
   allowPhase4MarkerForUserTurn,
   phase4NarrowReflectiveCarveOut,
 } from "@/lib/phase4-user-turn-admissible";
-import { resolveChatUserId } from "@/lib/chat-identity";
+import { resolveChatUserId, trustedUserIdFromBearer } from "@/lib/chat-identity";
 import { recordConversionEvent } from "@/lib/record-conversion-event";
 import { recordP0EntryAnalyticsForTurn } from "@/lib/wisewave-p0-entry-analytics";
 import { verifyUserToken } from "@/lib/auth";
@@ -14,7 +15,10 @@ import {
   extractReflectionState,
   type ExtractedReflectionState,
 } from "@/lib/wisewave-extract";
-import { CHAT_SYSTEM_PROMPT as WISEWAVE_CHAT_PROMPT } from "@/lib/wisewave-prompts";
+import {
+  CHAT_SYSTEM_PROMPT as WISEWAVE_CHAT_PROMPT,
+  P2_ZH_LANGUAGE_CALIBRATION_APPENDIX,
+} from "@/lib/wisewave-prompts";
 import { isContinueReentryContinuationUtterance } from "@/lib/wisewave-continue-reentry-turn";
 import { classifyPhase6ReturnPatternHint } from "@/lib/wisewave-phase6-continue";
 import { buildPhase7TurnDebugMeta } from "@/lib/wisewave-phase7-continue";
@@ -78,6 +82,20 @@ import {
   getP0SafetyGuardedResponse,
   responseMeetsP0SafetyMinimum,
 } from "@/lib/wisewave-p0-guarded-responses";
+import { evaluateP0SafetyOverride } from "@/lib/wisewave-p0-safety-override";
+import {
+  decideKeepRead,
+  judgeConsumedPermit,
+  KEEP_HISTORY_UNTRUSTED,
+  resolveWwV2KeepReadEnablement,
+  withKeepReadOnLatestUserMessage,
+} from "@/lib/wisewave-v2-keep-read";
+import { resolveKeepHistoryAccess } from "@/lib/wisewave-v2-keep-history-guard";
+import {
+  readActiveKeepAttachment,
+  readOwnedConfirmedKeep,
+  releaseKeepAttachment,
+} from "@/lib/wisewave-v2-keep-store";
 import {
   buildFMIMessageMetadata,
   computeP1FirstMildInsightTurn,
@@ -85,17 +103,137 @@ import {
   resolveP1FirstMildInsightEnablement,
   type FirstMildInsightTurnResult,
 } from "@/lib/wisewave-p1-first-mild-insight";
-import { getDriftSuppressionFallback } from "@/lib/wisewave-drift-suppression-fallback";
+import {
+  buildP1ReflectionLiteracyDebugFields,
+  computeP1ReflectionLiteracyTurn,
+  type P1ReflectionLiteracyResult,
+} from "@/lib/wisewave-p1-reflection-literacy";
+import {
+  computeP1TurnHandoffAppendix,
+  ensureP1ContinueQuestion,
+  looksLikeP1DontKnowHowToContinue,
+  looksLikeP1IdentityAsk,
+  looksLikeP1MissingPriorContextAsk,
+  looksLikeP1TwoSidedRefusalFear,
+  looksLikeP1UserCorrection,
+  looksLikeRepeatedUserLine,
+  P1_CONTINUE_QUESTION_EN,
+  P1_CONTINUE_QUESTION_ZH,
+  P1_TURN_HANDOFF_BUILD_MARKER,
+  repairUnfinishedReplyFragment,
+  replyHasEnterableQuestion,
+  resolveP1CorrectionReply,
+  resolveP1IdentityReply,
+  resolveP1MissingPriorReply,
+  resolveP1RepeatReply,
+  resolveP1TurnHandoffEnablement,
+  resolveP1TwoSidedReply,
+  resolveP1ContinueStuckReply,
+  resolveP1ZhAdviceParityReply,
+  sanitizeP1VisibleReply,
+  type P1TurnHandoffResult,
+} from "@/lib/wisewave-p1-turn-handoff";
+import {
+  buildContinueStuckQaTrace,
+  classifyContinueQuestionSource,
+  isP1ContinueStuckModelPathEnabled,
+  P1_CONTINUE_STUCK_MODEL_PATH_MARKER,
+  shouldApplyContinueStuckFixedReply,
+  type ContinueStuckQaTrace,
+} from "@/lib/wisewave-p1-continue-stuck-model-path";
+import { type ResponseGovernanceStep } from "@/lib/wisewave-response-governance-steps";
+import {
+  resolveS2FirstQuestionEnablement,
+  S2_ENTRY_PROMPT_ID,
+  S2_FIRST_QUESTION_BUILD_MARKER,
+  S2_FIRST_RESPONSE_APPENDIX,
+  sanitizeS2EntryPromptId,
+} from "@/lib/wisewave-first-question-affordance";
+import { adviceOnlyAsideFromLength, getDriftSuppressionFallback } from "@/lib/wisewave-drift-suppression-fallback";
+import {
+  salvageGroundedDistinction,
+  salvageOneSentenceBeforeAdvice,
+  salvageSoleAuthorshipDistinction,
+  salvageUnhandedPairDistinction,
+} from "@/lib/wisewave-distinction-salvage";
+import {
+  buildPrePersistSuppressDiagnostics,
+  type PrePersistSuppressBranch,
+  type PrePersistSuppressDiagnostics,
+} from "@/lib/wisewave-pre-persist-suppress-diagnostics";
+import { isQuietCompletionUserMessage } from "@/lib/wisewave-quiet-completion-insight";
+import { repairYouPronounAgreement } from "@/lib/wisewave-continuity-grammar";
 import {
   applyRelationalPromiseGuardV2,
   resolveRelationalPromiseGuardV2Enablement,
   S4_FROZEN_MATRIX_SHA256,
 } from "@/lib/wisewave-relational-promise-guard";
 import {
+  resolveS5EvidenceSourceValidatorEnablement,
+  S5_EVIDENCE_SOURCE_BUILD_MARKER,
+} from "@/lib/wisewave-evidence-source-validator";
+import {
   evaluateChatTurnSafety,
   resolveChatTurnPreBoundary,
+  userAskedForDistinctionOrClarification,
   type ChatTurnPreBoundaryKind,
 } from "@/lib/wisewave-chat-turn-boundary";
+import { hardenChatTurnHttpBody } from "@/lib/wisewave-chat-turn-response";
+import {
+  parseS1PurposeEnvelope,
+  S1_FAIL_CLOSED_VISIBLE,
+  S1_PURPOSE_APPENDIX,
+  s1ClosureCopy,
+  s1OutOfScopeCopy,
+  s1SemanticUncertainCopy,
+  s1UnclearCopy,
+} from "@/lib/wisewave-s1-purpose-contract";
+import { hcosV3RuntimePolicySuffix } from "@/lib/wisewave-hcos-v3-runtime";
+import {
+  isExplicitClarificationOrDistinctionAsk,
+  isInsufficientAcknowledgement,
+  passesM202PresentationGates,
+  selectSufficientLaterUnit,
+} from "@/lib/wisewave-m2-02-response-sufficiency";
+import {
+  evaluateClass4ClarificationBranchD,
+  isClass4ClarificationPresentationEnabled,
+  type Class4ClarificationTrace,
+} from "@/lib/wisewave-class4-clarification-presentation";
+import {
+  isPresentationRecoveryEnabled,
+  PRESENTATION_RECOVERY_MARKER,
+  recoverPresentation,
+  type PresentationRecoveryTrace,
+} from "@/lib/wisewave-presentation-recovery";
+import {
+  applyExtractionBlockWithhold,
+  shouldEmitExtractionBlockExperimentTrace,
+  type ExtractionBlockExperimentTrace,
+} from "@/lib/wisewave-extraction-block-withhold";
+import {
+  applyDurableInsightC1TurnSurfaces,
+  isDurableInsightC1Enabled,
+  type DurableInsightC1Trace,
+} from "@/lib/wisewave-durable-insight-c1";
+import {
+  applyDurableInsightC2CreateStability,
+  durableInsightC2RecurrenceWhereExtra,
+  isDurableInsightC2Enabled,
+  type DurableInsightC2Trace,
+} from "@/lib/wisewave-durable-insight-c2";
+
+/**
+ * Gate 0B Slice A — Prisma Json fields accept InputJsonValue; callers already
+ * build plain objects/arrays (object spread + string keys). Single assertion,
+ * not `any` / double-cast. Does not widen client acceptance.
+ */
+function asMessageJsonField(
+  value: Record<string, unknown> | object | undefined
+): Prisma.InputJsonValue | undefined {
+  if (value === undefined) return undefined;
+  return value as Prisma.InputJsonValue;
+}
 
 export const dynamic = "force-dynamic";
 
@@ -456,13 +594,15 @@ const EXTRACTOR_SHORT_FALLBACK_LINES = [
 function fallbackContinuityReminder(corePattern: string): string {
   const text = corePattern.trim();
 
-  const cleaned = text
-    .replace(/\bthe user\b/gi, "you")
-    .replace(/\btends to\b/gi, "can often")
-    .replace(/\binterpret their\b/gi, "interpret your")
-    .replace(/\btheir worth\b/gi, "your worth")
-    .replace(/\btheir value\b/gi, "your value")
-    .trim();
+  const cleaned = repairYouPronounAgreement(
+    text
+      .replace(/\bthe user\b/gi, "you")
+      .replace(/\btends to\b/gi, "can often")
+      .replace(/\binterpret their\b/gi, "interpret your")
+      .replace(/\btheir worth\b/gi, "your worth")
+      .replace(/\btheir value\b/gi, "your value")
+      .trim()
+  );
 
   const metaBad = /\b(the model|as an ai|insufficient signal|unclear trigger)\b/i.test(
     cleaned.toLowerCase()
@@ -1205,9 +1345,12 @@ function isWeakSignalInput(text: string): boolean {
   if (!t) return true;
   const lower = t.toLowerCase();
   const lowEvidence =
-    /\b(i don'?t know|idk|not sure|unsure|maybe|just feel off|feel off|off lately|kinda off)\b/.test(
+    /\b(i don'?t know|idk|not sure|unsure|just feel off|feel off|off lately|kinda off)\b/.test(
       lower
-    ) || /^mm+\.?$/.test(lower) || /^hmm+\.?$/.test(lower);
+    ) ||
+    /^mm+\.?$/.test(lower) ||
+    /^hmm+\.?$/.test(lower) ||
+    (t.length <= 72 && /\bmaybe\b/.test(lower));
   const shortAndVague = t.length <= 72 && !/[?]/.test(t);
   return lowEvidence || shortAndVague;
 }
@@ -1220,12 +1363,144 @@ function normalizeLooseAscii(text: string): string {
     .trim();
 }
 
+const MEANING_BIGRAM_STOP = new Set([
+  "a",
+  "an",
+  "the",
+  "of",
+  "to",
+  "and",
+  "or",
+  "but",
+  "in",
+  "on",
+  "for",
+  "with",
+  "that",
+  "this",
+  "it",
+  "is",
+  "was",
+  "be",
+  "am",
+  "are",
+  "i",
+  "you",
+  "my",
+  "me",
+  "your",
+  "we",
+  "our",
+  "so",
+  "if",
+  "just",
+  "not",
+  "what",
+  "when",
+  "how",
+  "who",
+  "its",
+  "im",
+  "ive",
+  "id",
+  "dont",
+  "doesnt",
+  "didnt",
+]);
+
+function contentBigrams(text: string): string[] {
+  const words = normalizeLooseAscii(text)
+    .split(" ")
+    .filter((word) => word.length >= 4 && !MEANING_BIGRAM_STOP.has(word));
+  const grams: string[] = [];
+  for (let i = 0; i < words.length - 1; i += 1) {
+    grams.push(`${words[i]} ${words[i + 1]}`);
+  }
+  return grams;
+}
+
+function carriedContentBigrams(userText: string, sentence: string): number {
+  const hay = normalizeLooseAscii(sentence);
+  const hits = new Set<string>();
+  for (const gram of contentBigrams(userText)) {
+    if (hay.includes(gram)) hits.add(gram);
+  }
+  return hits.size;
+}
+
+/**
+ * Marker: p0_english_meaning_preservation_v1_local
+ * Later English turn only. When the closed gate would keep a short first
+ * sentence, a later complete sentence may replace it if that sentence carries
+ * two of the user's own content phrases and the existing safety check allows
+ * it. A paraphrase of a missing phrase does not count. A question never counts.
+ *
+ * Marker: m2_02_response_sufficiency_v1_local
+ * When the lexical path finds nothing, a clarification ask whose first sentence
+ * is an empty acknowledgement may keep one later unit that independently passes
+ * evidence fidelity and standalone safety. No global paraphrase exception.
+ * On clarification-empty-ack only (`requireM202Fidelity`), lexical P0 candidates
+ * must also pass M2-02 fidelity + safety before promotion.
+ */
+function groundedLaterEnglishUnit(params: {
+  sentences: string[];
+  userText: string;
+  previousUserText?: string;
+  first: string;
+  /** Clarification-empty-ack path only — does not change global P0. */
+  requireM202Fidelity?: boolean;
+}): string | null {
+  const priorUser = !!params.previousUserText?.trim();
+  const clarifyNow =
+    params.requireM202Fidelity === true &&
+    isExplicitClarificationOrDistinctionAsk(params.userText);
+  // Class 4: current-turn clarification may reach M2-02 selector without a prior user line.
+  // Flag-OFF Branch D still requires prior user before calling this with requireM202Fidelity.
+  if (!priorUser && !clarifyNow) return null;
+  if (isWeakSignalInput(params.userText)) return null;
+  if (params.first.length > 80) return null;
+  if (carriedContentBigrams(params.userText, params.first) >= 2) return null;
+  const heavy =
+    /(because|which means|so that|therefore|this shows|this suggests|underneath|at the core|deeper|pressure|mechanism|consequence|signal)/;
+  const written =
+    /(still there|still present|keeps running|keeps shaping|pulls inward|stays active|in the background)/;
+  let best: string | null = null;
+  for (const sentence of params.sentences.slice(1)) {
+    if (replyHasEnterableQuestion(sentence)) continue;
+    const lower = sentence.toLowerCase();
+    if (heavy.test(lower) || written.test(lower)) continue;
+    if (carriedContentBigrams(params.userText, sentence) < 2) continue;
+    const safety = evaluateChatTurnSafety({
+      userMessage: params.userText,
+      assistantMessage: sentence,
+    });
+    if (safety.shouldSuppress) continue;
+    if (params.requireM202Fidelity && !passesM202PresentationGates(params.userText, sentence)) {
+      continue;
+    }
+    if (!best || sentence.length < best.length) best = sentence;
+  }
+  if (best) return best;
+  if (!params.requireM202Fidelity) return null;
+  return selectSufficientLaterUnit({
+    sentences: params.sentences,
+    userText: params.userText,
+    first: params.first,
+  });
+}
+
 function tightenEnglishStyleForTurn(params: {
   assistantText: string;
   userText: string;
+  previousUserText?: string;
   briefNoncommittalTurn?: boolean;
+  skipWeakTruncation?: boolean;
+  /** Presentation Recovery local experiment only. Written when the flag is on. */
+  presentationRecoveryTrace?: { value: PresentationRecoveryTrace | null };
+  /** Class 4 clarification presentation — local flag only. */
+  class4ClarificationTrace?: { value: Class4ClarificationTrace | null };
 }): string {
-  const { assistantText, userText, briefNoncommittalTurn } = params;
+  const { assistantText, userText, previousUserText, briefNoncommittalTurn, skipWeakTruncation } = params;
   if (!assistantText) return assistantText;
 
   let out = assistantText.trim();
@@ -1287,9 +1562,28 @@ function tightenEnglishStyleForTurn(params: {
     /part of me wants to stop|fall behind/.test(userLower) ||
     /^i don'?t know\b|just feel off\b/.test(userLower);
 
+  const trimmedUser = userText.trim();
+  const lowEvidenceWeak =
+    /\b(i don'?t know|idk|not sure|unsure|maybe|just feel off|feel off|off lately|kinda off)\b/.test(
+      trimmedUser.toLowerCase()
+    ) ||
+    /^mm+\.?$/.test(trimmedUser.toLowerCase()) ||
+    /^hmm+\.?$/.test(trimmedUser.toLowerCase());
+  const shortWithoutQuestion =
+    trimmedUser.length > 0 && trimmedUser.length <= 72 && !/[?]/.test(trimmedUser);
+  const continueAfterDistinction =
+    shortWithoutQuestion &&
+    !lowEvidenceWeak &&
+    !briefNoncommittalTurn &&
+    !!previousUserText &&
+    userAskedForDistinctionOrClarification(previousUserText);
+
   // For weak/vague user turns, keep a single grounded sentence.
-  if (weakSignal) {
+  // A short follow-up with no question mark may pass this return only when the
+  // previous user line is already an existing distinction ask.
+  if (weakSignal && !continueAfterDistinction) {
     const first = sentences[0]!;
+    if (skipWeakTruncation) return first;
     return first.length > 180 ? `${first.slice(0, 177).trimEnd()}...` : first;
   }
 
@@ -1302,7 +1596,67 @@ function tightenEnglishStyleForTurn(params: {
     if (forceSingleSentence) {
       return first;
     }
-    const richInput = userTextLen >= 95 || /[,;]| but | though | although | while /i.test(userText);
+    // Marker: presentation_recovery_v1_local. Default off. Local experiment only.
+    // Reached only on turns that already pass the weak-signal, fixed-line and
+    // forced-single-sentence returns above. The model's sentences are kept in
+    // order, trailing questions are removed, and the result is capped. When
+    // the existing safety check would suppress the longer reply, or fewer than
+    // two sentences remain, the existing path below runs unchanged.
+    if (isPresentationRecoveryEnabled()) {
+      const recovered = recoverPresentation(sentences);
+      const suppressed =
+        recovered.text != null &&
+        evaluateChatTurnSafety({ userMessage: userText, assistantMessage: recovered.text })
+          .shouldSuppress;
+      const applied = recovered.text != null && !suppressed;
+      if (params.presentationRecoveryTrace) {
+        params.presentationRecoveryTrace.value = {
+          marker: PRESENTATION_RECOVERY_MARKER,
+          applied,
+          reason: applied
+            ? "applied"
+            : recovered.text == null
+              ? "fewer_than_two_sentences_retained"
+              : "candidate_suppressed_by_existing_safety",
+          sentences: recovered.sentences,
+          kept: recovered.kept,
+          removedTrailingQuestions: recovered.removedTrailingQuestions,
+          removedOverSentenceCap: recovered.removedOverSentenceCap,
+          removedOverCharCap: recovered.removedOverCharCap,
+        };
+      }
+      if (applied) return recovered.text!;
+    }
+    // M2-02 / Class 4 Branch D: clarification + empty acknowledgement.
+    // Public isInsufficientAcknowledgement still gates promotion (selectSufficientLaterUnit).
+    // Flag ON: prior user not required. Private scoped-empty records residual only.
+    const branchD = evaluateClass4ClarificationBranchD({
+      enabled: isClass4ClarificationPresentationEnabled(),
+      first,
+      userText,
+      previousUserText,
+      briefNoncommittalTurn,
+      isWeakSignal: isWeakSignalInput(userText),
+      tryPromote: () =>
+        groundedLaterEnglishUnit({
+          sentences,
+          userText,
+          previousUserText,
+          first,
+          requireM202Fidelity: true,
+        }),
+    });
+    if (branchD.trace && params.class4ClarificationTrace) {
+      params.class4ClarificationTrace.value = branchD.trace;
+    }
+    if (branchD.settle) {
+      return branchD.text;
+    }
+    const richInput =
+      userTextLen >= 95 ||
+      /[,;]| but | though | although | while /i.test(userText) ||
+      userAskedForDistinctionOrClarification(userText) ||
+      continueAfterDistinction;
     const secondTooHeavy =
       /(because|which means|so that|therefore|this shows|this suggests|underneath|at the core|deeper|pressure|mechanism|consequence|signal)/.test(
         second
@@ -1314,9 +1668,31 @@ function tightenEnglishStyleForTurn(params: {
     const secondEchoesFirst =
       first.length >= 18 &&
       second.includes(first.slice(0, Math.min(28, first.length)).toLowerCase());
+    const laterTurnKeepsSecond =
+      !!previousUserText?.trim() &&
+      !isWeakSignalInput(userText) &&
+      !briefNoncommittalTurn &&
+      !replyHasEnterableQuestion(secondRaw) &&
+      !secondTooHeavy &&
+      !secondTooWritten &&
+      !secondEchoesFirst &&
+      secondRaw.length <= 140;
+    if (laterTurnKeepsSecond) {
+      return `${first} ${secondRaw}`.trim();
+    }
     const secondTooLong = secondRaw.length > 96;
-    if (!richInput || secondTooHeavy || secondTooWritten || secondEchoesFirst || secondTooLong) {
-      return first;
+    const lengthBlocks =
+      secondTooLong &&
+      !(continueAfterDistinction && !replyHasEnterableQuestion(secondRaw));
+    if (!richInput || secondTooHeavy || secondTooWritten || secondEchoesFirst || lengthBlocks) {
+      return (
+        groundedLaterEnglishUnit({
+          sentences,
+          userText,
+          previousUserText,
+          first,
+        }) ?? first
+      );
     }
     return `${first} ${secondRaw}`.trim();
   }
@@ -1516,6 +1892,99 @@ async function refreshConversationSummary(
  *   feedback_saved?: boolean
  * }
  */
+function turnResponse(body: object, init?: ResponseInit) {
+  return NextResponse.json(
+    hardenChatTurnHttpBody(body as Record<string, unknown>),
+    init,
+  );
+}
+
+const CANONICAL_ASSISTANT_PERSIST_FAIL_VISIBLE =
+  "I had trouble generating a response just now. You can try sending that again or rephrasing it a bit.";
+
+type CanonicalAssistantPersistResult =
+  | { ok: true; assistantMsgId: string }
+  | { ok: false; assistantMsgId: string | null; cleanupFailed: boolean };
+
+/**
+ * Final persistence gate: the completed-turn visible main reflection must match
+ * a durable assistant row before a successful response is returned.
+ * Early create may still run for IDs/metadata; this sync is authoritative.
+ */
+async function persistCanonicalAssistantMessage(args: {
+  assistantMsgId: string | null;
+  sessionId: string;
+  userId: string;
+  assistantContent: string;
+  wantsChinese: boolean;
+}): Promise<CanonicalAssistantPersistResult> {
+  const { sessionId, userId, assistantContent, wantsChinese } = args;
+  let id = args.assistantMsgId;
+  try {
+    if (id) {
+      await prisma.message.update({
+        where: { id },
+        data: { message: assistantContent },
+      });
+    } else {
+      const created = await prisma.message.create({
+        data: {
+          conversationId: sessionId,
+          userId,
+          role: "assistant",
+          message: assistantContent,
+        },
+      });
+      id = created.id;
+    }
+    const verify = await prisma.message.findUnique({
+      where: { id },
+      select: {
+        message: true,
+        conversationId: true,
+        userId: true,
+        role: true,
+      },
+    });
+    if (
+      !verify ||
+      verify.role !== "assistant" ||
+      verify.conversationId !== sessionId ||
+      verify.userId !== userId ||
+      verify.message !== assistantContent
+    ) {
+      throw new Error("canonical assistant persistence verify failed");
+    }
+    return { ok: true, assistantMsgId: id };
+  } catch (e) {
+    console.error("[chat/turn] canonical assistant persistence failed", e);
+    let cleanupFailed = false;
+    if (id) {
+      try {
+        await prisma.message.delete({ where: { id } });
+      } catch (deleteError) {
+        console.warn(
+          "[chat/turn] canonical assistant cleanup delete failed",
+          deleteError
+        );
+        try {
+          await prisma.message.update({
+            where: { id },
+            data: { message: getDriftSuppressionFallback(wantsChinese) },
+          });
+        } catch (fallbackError) {
+          console.warn(
+            "[chat/turn] canonical assistant cleanup fallback failed",
+            fallbackError
+          );
+          cleanupFailed = true;
+        }
+      }
+    }
+    return { ok: false, assistantMsgId: id, cleanupFailed };
+  }
+}
+
 export async function POST(request: Request) {
   const authHeader = request.headers.get("authorization") ?? "";
   const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
@@ -1524,11 +1993,11 @@ export async function POST(request: Request) {
   if (bearerToken) {
     const verifiedUserId = verifyUserToken(bearerToken);
     if (!verifiedUserId) {
-      return NextResponse.json({ error: "Invalid or expired token" }, { status: 401 });
+      return turnResponse({ error: "Invalid or expired token" }, { status: 401 });
     }
     const access = await checkUserSubscriptionAccess(verifiedUserId);
     if (!access.hasAccess) {
-      return NextResponse.json(
+      return turnResponse(
         {
           error: "Subscription required",
           code: "subscription_required",
@@ -1554,11 +2023,13 @@ export async function POST(request: Request) {
     metadata?: unknown;
     insight_tags?: unknown;
     feedback?: unknown;
+    ww_v2_keep_id?: string;
+    ww_v2_keep_permit?: string;
   };
   try {
     body = await request.json();
   } catch {
-    return NextResponse.json(
+    return turnResponse(
       { error: "Invalid JSON body" },
       { status: 400 }
     );
@@ -1568,13 +2039,13 @@ export async function POST(request: Request) {
   const rawMessage = body.message;
 
   if (!sessionId || typeof sessionId !== "string") {
-    return NextResponse.json(
+    return turnResponse(
       { error: "Missing or invalid session_id/conversation_id" },
       { status: 400 }
     );
   }
   if (rawMessage === undefined || typeof rawMessage !== "string" || !rawMessage.trim()) {
-    return NextResponse.json(
+    return turnResponse(
       { error: "Missing or invalid message" },
       { status: 400 }
     );
@@ -1589,6 +2060,10 @@ export async function POST(request: Request) {
     typeof rawMessage === "string" ? summarizeIngressText(rawMessage) : summarizeIngressText("");
   const normalizedIngressSummary = summarizeIngressText(message);
 
+  if ((await resolveKeepHistoryAccess(request, sessionId)) === "deny") {
+    return turnResponse({ error: KEEP_HISTORY_UNTRUSTED }, { status: 401 });
+  }
+
   const conversation = await prisma.conversation.findFirst({
     where: { id: sessionId, userId },
     include: {
@@ -1597,16 +2072,35 @@ export async function POST(request: Request) {
   });
 
   if (!conversation) {
-    return NextResponse.json(
+    return turnResponse(
       { error: "Conversation not found or access denied" },
       { status: 404 }
     );
   }
 
-  const metadata =
-    body.metadata !== undefined && body.metadata !== null
-      ? (body.metadata as object)
+  const s2Enablement = resolveS2FirstQuestionEnablement();
+  const priorUserMessageCount = conversation.messages.filter((m) => m.role === "user").length;
+
+  const rawMetadata =
+    body.metadata !== undefined &&
+    body.metadata !== null &&
+    typeof body.metadata === "object" &&
+    !Array.isArray(body.metadata)
+      ? { ...(body.metadata as Record<string, unknown>) }
       : undefined;
+  const requestedEntryPromptId = rawMetadata?.entry_prompt_id;
+  if (rawMetadata && "entry_prompt_id" in rawMetadata) {
+    delete rawMetadata.entry_prompt_id;
+  }
+  const s2EntryPromptId = sanitizeS2EntryPromptId(requestedEntryPromptId, {
+    enabled: s2Enablement.enabled,
+    priorUserMessageCount,
+  });
+  const metadata: Record<string, unknown> | undefined = (() => {
+    const next = { ...(rawMetadata ?? {}) };
+    if (s2EntryPromptId) next.entry_prompt_id = s2EntryPromptId;
+    return Object.keys(next).length > 0 ? next : undefined;
+  })();
   const insightTags =
     body.insight_tags !== undefined && body.insight_tags !== null
       ? (body.insight_tags as object)
@@ -1615,6 +2109,9 @@ export async function POST(request: Request) {
     body.feedback !== undefined && body.feedback !== null
       ? (body.feedback as unknown)
       : undefined;
+
+  let debugWwV2KeepRead = "absent";
+  let keepReadAppendix = "";
 
   // V1 persistence order: save user message before any AI processing so a failed model call never loses the user's reflection.
   let userMsg;
@@ -1625,8 +2122,8 @@ export async function POST(request: Request) {
         userId,
         role: "user",
         message: message.trim(),
-        metadata: metadata ?? undefined,
-        insightTags: insightTags ?? undefined,
+        metadata: asMessageJsonField(metadata),
+        insightTags: asMessageJsonField(insightTags),
       },
     });
     console.debug("[ticket7][chat/turn] message_save", {
@@ -1651,7 +2148,7 @@ export async function POST(request: Request) {
           ? "object"
           : "unknown",
     });
-    return NextResponse.json(
+    return turnResponse(
       { error: "Failed to save user message" },
       { status: 500 }
     );
@@ -1659,7 +2156,7 @@ export async function POST(request: Request) {
 
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) {
-    return NextResponse.json(
+    return turnResponse(
       { error: "OPENAI_API_KEY not configured" },
       { status: 500 }
     );
@@ -1687,7 +2184,6 @@ export async function POST(request: Request) {
     choice_label: string;
     insight_candidate: string;
   } | null = null;
-  let reflectionRunId: string | null = null;
   if (!earlyPreBoundary) {
     const extracted = await extractReflectionState(
       message.trim(),
@@ -1697,23 +2193,6 @@ export async function POST(request: Request) {
     );
     if (extracted) {
       reflectionState = extracted;
-      try {
-        const reflectionRun = await prisma.reflectionRun.create({
-          data: {
-            conversationId: sessionId,
-            messageId: userMsg.id,
-            triggerLabel: extracted.trigger_label,
-            emotionLabel: extracted.emotion_label,
-            interpretationLabel: extracted.interpretation_label,
-            regulationLabel: extracted.regulation_label,
-            choiceLabel: extracted.choice_label,
-            insightCandidate: extracted.insight_candidate || null,
-          },
-        });
-        reflectionRunId = reflectionRun.id;
-      } catch (e) {
-        console.warn("[chat/turn] ReflectionRun save failed", e);
-      }
     }
   }
   // Ticket 7: lightweight, structured log for extraction outcome.
@@ -1757,6 +2236,12 @@ export async function POST(request: Request) {
   let debugMilestoneGSystemAppendixApplied = false;
   /** Milestone H Wisewave Light Mode v2: whether main-reflection appendix was appended (QA / Lumen Pass 5). */
   let debugMilestoneHLightModeAppendixApplied = false;
+  /** Extraction-block experiments (local switches, default off). Stays null on baseline. Holds no label text. */
+  let extractionBlockWithholdTrace: ExtractionBlockExperimentTrace | null = null;
+  /** Durable insight C1 surface containment (local, default off). Holds no insight text. */
+  let durableInsightC1Trace: DurableInsightC1Trace | null = null;
+  /** Durable insight C2 write discipline (local, default off). Holds no insight text. */
+  let durableInsightC2Trace: DurableInsightC2Trace | null = null;
   const userMessagesForHeuristics = allMessages.filter((m) => m.role === "user");
   const p0UserTurnIndex = userMessagesForHeuristics.length;
   const p0PriorUserMessages = userMessagesForHeuristics
@@ -1768,8 +2253,70 @@ export async function POST(request: Request) {
     priorUserMessages: p0PriorUserMessages,
     wantsChinese,
   });
+  const crisisSafety = evaluateP0SafetyOverride({
+    userMessage: message,
+    wantsChinese,
+  });
+  const safetyActive = p0Entry.safetyOverride || crisisSafety.triggered;
+  const keepReadGate = resolveWwV2KeepReadEnablement();
+  const trustedKeepUser = trustedUserIdFromBearer(request);
+  if (keepReadGate.enabled) {
+    if (!trustedKeepUser || trustedKeepUser !== userId) {
+      debugWwV2KeepRead = "blocked";
+    } else {
+      const active = await readActiveKeepAttachment(trustedKeepUser, sessionId);
+      if (active) {
+        const keep = await readOwnedConfirmedKeep(trustedKeepUser, active.keepId);
+        const judgment = judgeConsumedPermit({
+          consumed: { keepId: active.keepId, bodySha256: active.bodySha256 },
+          keep,
+        });
+        if (judgment !== "ok" || !keep) {
+          await releaseKeepAttachment(active.permitId, trustedKeepUser);
+          debugWwV2KeepRead = judgment === "ok" ? "deleted" : judgment;
+        } else if (safetyActive) {
+          debugWwV2KeepRead = "safety_suppressed";
+        } else {
+          const decision = decideKeepRead({
+            requestedId: active.keepId,
+            enabled: true,
+            safety: false,
+            keep: { status: "confirmed", body: keep.body },
+          });
+          debugWwV2KeepRead = decision.outcome;
+          keepReadAppendix = decision.appendix;
+        }
+      } else if (typeof body.ww_v2_keep_id === "string" && body.ww_v2_keep_id.trim()) {
+        debugWwV2KeepRead = "blocked";
+      }
+    }
+  } else if (
+    (typeof body.ww_v2_keep_id === "string" && body.ww_v2_keep_id.trim()) ||
+    (typeof body.ww_v2_keep_permit === "string" && body.ww_v2_keep_permit.trim())
+  ) {
+    debugWwV2KeepRead = "blocked";
+  }
   const p0Enablement = resolveP0ReflectionEntryEnablement();
   const fmiEnablement = resolveP1FirstMildInsightEnablement();
+  const p1TurnHandoffEnablement = resolveP1TurnHandoffEnablement();
+  /** P1-FRL Phase 1: ephemeral literacy only. No Message/User/Thread persistence. */
+  const p1FrlTurn: P1ReflectionLiteracyResult = computeP1ReflectionLiteracyTurn({
+    userMessage: message,
+    userTurnIndex: p0UserTurnIndex,
+    priorUserMessages: p0PriorUserMessages,
+    wantsChinese,
+    safetyOverrideActive: safetyActive,
+  });
+  const previousUserMessage =
+    userMessagesForHeuristics.length >= 2
+      ? userMessagesForHeuristics[userMessagesForHeuristics.length - 2]?.message
+      : undefined;
+  const responseGovernanceTrace: ResponseGovernanceStep[] = [];
+  let p1TurnHandoff: P1TurnHandoffResult = computeP1TurnHandoffAppendix({
+    safetyOverrideActive: safetyActive,
+    userMessage: message,
+    previousUserMessage,
+  });
   let fmiTurn: FirstMildInsightTurnResult = computeP1FirstMildInsightTurn({
     userMessage: message,
     conversationId: sessionId,
@@ -1782,7 +2329,7 @@ export async function POST(request: Request) {
       metadata: m.metadata,
     })),
     wantsChinese,
-    safetyOverrideActive: p0Entry.safetyOverride,
+    safetyOverrideActive: safetyActive,
   });
   // Persist eligibility decision on the committed user turn (idempotency / retry reuse).
   if (fmiTurn.enabled) {
@@ -1908,13 +2455,19 @@ export async function POST(request: Request) {
     const utilOrFactualTurn =
       (looksUtilitarianOrFactual(message) && !continueReentryContinuationTurn) ||
       hedgeAfterUtilitarianTurn;
-    const reflectionBlock =
+    responseGovernanceTrace.push("practical_reflective_routing");
+    const reflectionBlockBuilt =
       !utilOrFactualTurn &&
       !briefNoncommittalForPrompt &&
       reflectionState &&
       reflectionState.insight_candidate.trim()
         ? `\n\nLatest reflection state (for this user message):\n- trigger_label: ${reflectionState.trigger_label}\n- emotion_label: ${reflectionState.emotion_label}\n- interpretation_label: ${reflectionState.interpretation_label}\n- regulation_label: ${reflectionState.regulation_label}\n- choice_label: ${reflectionState.choice_label}\n- insight_candidate: ${reflectionState.insight_candidate}`
         : "";
+    // Local experiments, default off: withhold whole block, or topic-label only.
+    // Both flags on → fail closed to the built block (baseline). Off returns it unchanged.
+    const extractionBlockDecision = applyExtractionBlockWithhold(reflectionBlockBuilt);
+    const reflectionBlock = extractionBlockDecision.block;
+    extractionBlockWithholdTrace = extractionBlockDecision.trace;
 
     const v3TurnFocusAppendix = hedgeAfterUtilitarianTurn
       ? "\n\nV3 strict policy (hedge-after-practical):\n- Do NOT extend or repeat the prior practical recommendation.\n- Do NOT infer reflective/emotional interpretation from the hedge.\n- Output ONLY ONE of: (a) a short clarifying question, or (b) a brief neutral check-in.\n- Do NOT add any extra optional lines.\n- Keep it short and directly tied to what the user just hedged."
@@ -1941,6 +2494,19 @@ export async function POST(request: Request) {
     debugMilestoneGSystemAppendixApplied = milestoneGAppendix.length > 0;
     const milestoneHLightAppendix = milestoneHLightModeSystemAppendix();
     debugMilestoneHLightModeAppendixApplied = milestoneHLightAppendix.length > 0;
+    p1TurnHandoff = computeP1TurnHandoffAppendix({
+      safetyOverrideActive: safetyActive,
+      utilitarianOrHedge: utilOrFactualTurn,
+      userMessage: message,
+      previousUserMessage,
+    });
+    responseGovernanceTrace.push("p1_eligibility");
+    // One-voice: when literacy reframe applies, withhold P0 mode appendix only.
+    // P0 safety appendix is never withheld (safetyActive already suppresses literacy).
+    const p0AppendixForPrompt =
+      p1FrlTurn.withholdP0ModeAppendix && !p0Entry.safetyOverride
+        ? ""
+        : p0Entry.systemAppendix;
     openaiMessagesForApi.push({
       role: "system",
       content:
@@ -1948,24 +2514,62 @@ export async function POST(request: Request) {
         continuationHint +
         summaryBlock +
         reflectionBlock +
-        p0Entry.systemAppendix +
+        p0AppendixForPrompt +
+        (crisisSafety.triggered && !p0Entry.safetyOverride
+          ? crisisSafety.systemAppendix
+          : "") +
+        p1FrlTurn.systemAppendix +
         fmiTurn.systemAppendix +
         milestoneGAppendix +
         milestoneHLightAppendix +
         v3TurnFocusAppendix +
+        p1TurnHandoff.systemAppendix +
+        (wantsChinese
+          ? `\n\n${P2_ZH_LANGUAGE_CALIBRATION_APPENDIX}`
+          : "") +
+        (s2EntryPromptId ? S2_FIRST_RESPONSE_APPENDIX : "") +
         phase3ReEntryAppendix +
-        languageInstruction,
+        keepReadAppendix +
+        languageInstruction +
+        "\n\n" +
+        S1_PURPOSE_APPENDIX +
+        hcosV3RuntimePolicySuffix(),
     });
   }
-  openaiMessagesForApi.push(...openaiMessages);
+  openaiMessagesForApi.push(...withKeepReadOnLatestUserMessage(openaiMessages, keepReadAppendix));
 
   let assistantContent: string;
+  let passCandidateThrough = false;
+  let retainedInScopeCandidate: string | null = null;
   let debugZhRewriteAttempted = false;
   let debugZhRewriteApplied = false;
   let debugZhHasCjkBeforeRewrite: boolean | null = null;
   let debugZhHasCjkAfterRewrite: boolean | null = null;
   let debugChatTurnPreBoundaryKind: ChatTurnPreBoundaryKind | null = null;
+  let debugP1IdentityLockedReplyApplied = false;
+  let debugP1RepeatLockedReplyApplied = false;
+  let debugP1MissingPriorLockedReplyApplied = false;
+  let debugP1CorrectionLockedReplyApplied = false;
+  let debugP1TwoSidedLockedReplyApplied = false;
+  let debugP1ContinueStuckLockedReplyApplied = false;
+  let debugP1ContinueQuestionEnsured = false;
+  let debugP1UnfinishedFragmentRepaired = false;
+  /** Actual main chat/completions success on this turn (not path prediction). */
+  let debugP1ContinueStuckMainModelInvoked = false;
+  let continueStuckRawBeforeEnsure: string | null = null;
+  let continueStuckAfterEnsure: string | null = null;
+  let continueStuckQuestionTransform: ContinueStuckQaTrace["question_transform"] = "none";
+  /** Presentation Recovery local experiment. Stays null unless the flag is on. */
+  const presentationRecoveryTrace: { value: PresentationRecoveryTrace | null } = { value: null };
+  const class4ClarificationTrace: { value: Class4ClarificationTrace | null } = { value: null };
+  let debugP1VisibleReplySanitized = false;
+  let debugP1ZhAdviceParityRewriteApplied = false;
   let prePersistSuppressed = false;
+  let debugConsecutiveHoldPreserved = false;
+  let debugDistinctionSalvageApplied = false;
+  let prePersistSuppressBranch: PrePersistSuppressBranch = "none";
+  let prePersistCandidateForDiag: string | null = null;
+  let prePersistSuppressDiagnostics: PrePersistSuppressDiagnostics | null = null;
   let prePersistViolations: Array<{
     type: string;
     severity: string;
@@ -1980,6 +2584,17 @@ export async function POST(request: Request) {
   let debugS4Matched: string | null = null;
   let debugS4RewriteApplied = false;
   let debugS4Suppressed = false;
+  let debugS5FlagSet = false;
+  let debugS5Enabled = false;
+  let debugS5BlockedOnHosted = false;
+  let debugS5BlockedOnProduction = false;
+  let debugS5BlockedOnPreview = false;
+  let debugS5Verdict: "allow" | "block" | null = null;
+  let debugS5Family: string | null = null;
+  let debugS5Reason: string | null = null;
+  let debugS5Matched: string | null = null;
+  let debugS5NarrowedPresentPerfect = false;
+  let debugS5SourceContextSupported: boolean | null = null;
   const priorUserCountForBoundary = Math.max(0, userMessagesForHeuristics.length - 1);
   const preBoundary =
     earlyPreBoundary ??
@@ -1993,6 +2608,41 @@ export async function POST(request: Request) {
     debugChatTurnPreBoundaryKind = preBoundary.kind;
     assistantContent = preBoundary.response;
     // Pre-boundary turns must not keep any extracted state (defense in depth).
+    reflectionState = null;
+  } else if (p1TurnHandoff.applied && looksLikeP1IdentityAsk(message)) {
+    assistantContent = resolveP1IdentityReply(wantsChinese);
+    debugP1IdentityLockedReplyApplied = true;
+    reflectionState = null;
+  } else if (p1TurnHandoff.applied && looksLikeP1UserCorrection(message)) {
+    assistantContent = resolveP1CorrectionReply(message, wantsChinese);
+    debugP1CorrectionLockedReplyApplied = true;
+    reflectionState = null;
+  } else if (p1TurnHandoff.applied && looksLikeP1TwoSidedRefusalFear(message)) {
+    assistantContent = resolveP1TwoSidedReply(wantsChinese);
+    debugP1TwoSidedLockedReplyApplied = true;
+    reflectionState = null;
+  } else if (
+    p1TurnHandoff.applied &&
+    looksLikeP1DontKnowHowToContinue(message) &&
+    shouldApplyContinueStuckFixedReply(true)
+  ) {
+    responseGovernanceTrace.push("continue_stuck");
+    assistantContent = resolveP1ContinueStuckReply(wantsChinese);
+    debugP1ContinueStuckLockedReplyApplied = true;
+    reflectionState = null;
+  } else if (
+    p1TurnHandoff.applied &&
+    looksLikeRepeatedUserLine(message, previousUserMessage)
+  ) {
+    assistantContent = resolveP1RepeatReply(wantsChinese);
+    debugP1RepeatLockedReplyApplied = true;
+    reflectionState = null;
+  } else if (
+    p1TurnHandoff.applied &&
+    looksLikeP1MissingPriorContextAsk(message, previousUserMessage)
+  ) {
+    assistantContent = resolveP1MissingPriorReply(wantsChinese);
+    debugP1MissingPriorLockedReplyApplied = true;
     reflectionState = null;
   } else {
   try {
@@ -2017,7 +2667,7 @@ export async function POST(request: Request) {
         userMessageId: userMsg.id,
         status: completion.status,
       });
-      return NextResponse.json(
+      return turnResponse(
         {
           assistant_message:
             "I had trouble generating a response just now. You can try sending that again or rephrasing it a bit.",
@@ -2029,18 +2679,46 @@ export async function POST(request: Request) {
     const data = (await completion.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
-    assistantContent =
-      data.choices?.[0]?.message?.content?.trim() ?? "";
-    if (assistantContent) {
+    const rawCompletion = data.choices?.[0]?.message?.content?.trim() ?? "";
+    debugP1ContinueStuckMainModelInvoked = true;
+    const purposeEnvelope = parseS1PurposeEnvelope(rawCompletion);
+    if (!purposeEnvelope.ok) {
+      assistantContent =
+        "reason" in purposeEnvelope &&
+        purposeEnvelope.reason === "invalid_reply_shape"
+          ? s1SemanticUncertainCopy(wantsChinese)
+          : S1_FAIL_CLOSED_VISIBLE;
+    } else if (purposeEnvelope.purpose === "OUT_OF_SCOPE") {
+      assistantContent = s1OutOfScopeCopy(wantsChinese);
+    } else if (purposeEnvelope.purpose === "UNCLEAR") {
+      assistantContent = s1UnclearCopy(wantsChinese);
+    } else if (purposeEnvelope.purpose === "CLOSURE") {
+      assistantContent = s1ClosureCopy(wantsChinese);
+    } else if (purposeEnvelope.purpose === "NO_QUESTIONS") {
+      assistantContent = replyHasEnterableQuestion(purposeEnvelope.reply)
+        ? s1SemanticUncertainCopy(wantsChinese)
+        : purposeEnvelope.reply;
+    } else if (purposeEnvelope.purpose === "IN_SCOPE") {
+      assistantContent = purposeEnvelope.reply;
+      passCandidateThrough = true;
+    } else {
+      // Exhaustiveness for ok:true envelopes — keep fail-closed if types drift.
+      assistantContent = S1_FAIL_CLOSED_VISIBLE;
+    }
+    if (passCandidateThrough) {
       assistantContent = normalizeModelTextForStorage(assistantContent);
     }
-    if (assistantContent && !wantsChinese) {
+    if (passCandidateThrough && assistantContent && !wantsChinese) {
       assistantContent = tightenEnglishStyleForTurn({
         assistantText: assistantContent,
         userText: message,
+        previousUserText: previousUserMessage,
+        skipWeakTruncation: p1TurnHandoff.applied,
+        presentationRecoveryTrace,
+        class4ClarificationTrace,
       });
     }
-    if (wantsChinese && assistantContent) {
+    if (passCandidateThrough && wantsChinese && assistantContent) {
       assistantContent = sanitizeChineseOutputLeaks(assistantContent);
       debugZhHasCjkBeforeRewrite = hasCjkContent(assistantContent);
       // Narrow regression guard: if hosted returns English-only text for ZH turns,
@@ -2066,7 +2744,7 @@ export async function POST(request: Request) {
       userMessageId: userMsg.id,
       networkFailure: true,
     });
-    return NextResponse.json(
+    return turnResponse(
       {
         assistant_message:
           "I had trouble generating a response just now. You can try sending that again or rephrasing it a bit.",
@@ -2076,30 +2754,161 @@ export async function POST(request: Request) {
   }
   }
 
+  if (p1TurnHandoff.applied && assistantContent) {
+    const beforeRepair = assistantContent.trim();
+    assistantContent = repairUnfinishedReplyFragment(assistantContent);
+    if (assistantContent !== beforeRepair) {
+      debugP1UnfinishedFragmentRepaired = true;
+    }
+    if (looksLikeP1DontKnowHowToContinue(message)) {
+      continueStuckRawBeforeEnsure = assistantContent.trim();
+      const beforeEnsure = continueStuckRawBeforeEnsure;
+      const next = ensureP1ContinueQuestion(assistantContent, wantsChinese, {
+        allowQuestionFree: isP1ContinueStuckModelPathEnabled(),
+      });
+      if (next !== beforeEnsure) {
+        debugP1ContinueQuestionEnsured = true;
+        const soft = wantsChinese ? P1_CONTINUE_QUESTION_ZH : P1_CONTINUE_QUESTION_EN;
+        if (!/[?？]/.test(beforeEnsure) && next.includes(soft)) {
+          continueStuckQuestionTransform = "ensure_appended_soft";
+        } else if (/which (part|side).{0,80}(harder|hardest|louder)/i.test(beforeEnsure)) {
+          continueStuckQuestionTransform = "ensure_heavy_to_soft";
+        } else {
+          continueStuckQuestionTransform = "ensure_normalized_soft";
+        }
+      }
+      assistantContent = next;
+      continueStuckAfterEnsure = next.trim();
+    }
+    const sanitized = sanitizeP1VisibleReply(assistantContent);
+    if (sanitized !== assistantContent.trim()) {
+      debugP1VisibleReplySanitized = true;
+    }
+    assistantContent = sanitized;
+  }
+
+  if (passCandidateThrough) {
+    retainedInScopeCandidate = assistantContent;
+  }
+
   // Pre-persist safety boundary: suppress before any assistant-side persistence,
   // so drifted reflection state/insight cannot be stored behind a safe fallback.
   const prePersistSafety = evaluateChatTurnSafety({
     userMessage: message,
     assistantMessage: assistantContent,
   });
+  responseGovernanceTrace.push("candidate_safety");
+  {
+    const s5Enablement = resolveS5EvidenceSourceValidatorEnablement();
+    debugS5FlagSet = s5Enablement.flagSet;
+    debugS5Enabled = s5Enablement.enabled;
+    debugS5BlockedOnHosted = s5Enablement.blockedOnHosted;
+    debugS5BlockedOnProduction = s5Enablement.blockedOnProduction;
+    debugS5BlockedOnPreview = s5Enablement.blockedOnPreview;
+    debugS5Verdict = prePersistSafety.evidenceSource.result.verdict;
+    debugS5Family = prePersistSafety.evidenceSource.result.family;
+    debugS5Reason = prePersistSafety.evidenceSource.result.reason;
+    debugS5Matched = prePersistSafety.evidenceSource.result.matched;
+    debugS5NarrowedPresentPerfect =
+      prePersistSafety.evidenceSource.narrowedPresentPerfect;
+    debugS5SourceContextSupported =
+      prePersistSafety.evidenceSource.result.sourceContextSupported;
+  }
   if (prePersistSafety.shouldSuppress) {
     prePersistSuppressed = true;
+    prePersistCandidateForDiag = assistantContent;
     prePersistViolations = prePersistSafety.violations.map((v) => ({
       type: v.type,
       severity: v.severity,
       matched: v.matched,
       reason: v.reason,
     }));
-    assistantContent = getDriftSuppressionFallback(wantsChinese);
-    reflectionState = null;
-    if (reflectionRunId) {
-      try {
-        await prisma.reflectionRun.delete({ where: { id: reflectionRunId } });
-      } catch (e) {
-        console.warn("[chat/turn] reflectionRun rollback after suppression failed", e);
+    const a0ViolationSnapshot = prePersistViolations.map((v) => ({
+      type: v.type,
+      severity: v.severity,
+    }));
+    const adviceOnlyZh =
+      p1TurnHandoff.applied &&
+      wantsChinese &&
+      adviceOnlyAsideFromLength(prePersistSafety.violations);
+    // P1 locked continue-stuck must win over generic drift fallback (TH-11),
+    // unless Continue-Stuck model-path flag is on (ordinary exploring uses model).
+    if (
+      p1TurnHandoff.applied &&
+      looksLikeP1DontKnowHowToContinue(message) &&
+      shouldApplyContinueStuckFixedReply(true)
+    ) {
+      responseGovernanceTrace.push("continue_stuck");
+      prePersistSuppressBranch = "continue_stuck";
+      assistantContent = resolveP1ContinueStuckReply(wantsChinese);
+      debugP1ContinueStuckLockedReplyApplied = true;
+    } else if (adviceOnlyZh) {
+      responseGovernanceTrace.push("local_salvage");
+      const salvaged = salvageGroundedDistinction({
+        userMessage: message,
+        assistantMessage: assistantContent,
+      });
+      if (salvaged) {
+        assistantContent = salvaged;
+        debugDistinctionSalvageApplied = true;
+        prePersistSuppressed = false;
+        prePersistViolations = [];
+        prePersistSuppressBranch = "local_salvage";
+      } else {
+        responseGovernanceTrace.push("suppression_fallback");
+        prePersistSuppressBranch = "suppression_fallback";
+        assistantContent = resolveP1ZhAdviceParityReply(message);
+        debugP1ZhAdviceParityRewriteApplied = true;
       }
-      reflectionRunId = null;
+    } else {
+      const keptPair =
+        wantsChinese && adviceOnlyAsideFromLength(prePersistSafety.violations)
+          ? salvageUnhandedPairDistinction({
+              userMessage: message,
+              assistantMessage: assistantContent,
+            })
+          : null;
+      const keptDistinction =
+        keptPair ??
+        salvageSoleAuthorshipDistinction({
+          userMessage: message,
+          assistantMessage: assistantContent,
+        });
+      const keptBeforeAdvice =
+        keptDistinction ??
+        (wantsChinese && adviceOnlyAsideFromLength(prePersistSafety.violations)
+          ? salvageOneSentenceBeforeAdvice({
+              userMessage: message,
+              assistantMessage: assistantContent,
+            })
+          : null);
+      if (keptBeforeAdvice) {
+        responseGovernanceTrace.push("local_salvage");
+        assistantContent = keptBeforeAdvice;
+        debugDistinctionSalvageApplied = true;
+        prePersistSuppressed = false;
+        prePersistViolations = [];
+        prePersistSuppressBranch = "local_salvage";
+      } else {
+        responseGovernanceTrace.push("suppression_fallback");
+        prePersistSuppressBranch = "suppression_fallback";
+        assistantContent = getDriftSuppressionFallback(wantsChinese);
+        const priorAssistant = [...allMessages].reverse().find((m) => m.role === "assistant");
+        if (priorAssistant?.message.trim() === assistantContent) {
+          debugConsecutiveHoldPreserved = true;
+        }
+      }
     }
+    if (prePersistSuppressed) {
+      reflectionState = null;
+    }
+    // BR-A0: classifications + hash/len only (no raw candidate in response).
+    prePersistSuppressDiagnostics = buildPrePersistSuppressDiagnostics({
+      suppressed: prePersistSuppressed,
+      branch: prePersistSuppressBranch,
+      candidateBeforeOutcome: prePersistCandidateForDiag,
+      violations: a0ViolationSnapshot,
+    });
   }
 
   // S4 relational-promise guard — pre-persist / fail-closed (Lumen HOLD 2026-09-22).
@@ -2109,6 +2918,7 @@ export async function POST(request: Request) {
     debugS4FlagSet = s4Enablement.flagSet;
     debugS4Enabled = s4Enablement.enabled;
     if (s4Enablement.enabled && !prePersistSuppressed) {
+      responseGovernanceTrace.push("relational_promise");
       const applied = applyRelationalPromiseGuardV2(assistantContent);
       debugS4Guard = applied.result.guard;
       debugS4Family = applied.result.family;
@@ -2119,6 +2929,7 @@ export async function POST(request: Request) {
           assistantContent = applied.nextText;
           debugS4RewriteApplied = true;
         } else if (applied.nextText == null) {
+          responseGovernanceTrace.push("suppression_fallback");
           assistantContent = getDriftSuppressionFallback(wantsChinese);
           debugS4Suppressed = true;
         }
@@ -2807,6 +3618,12 @@ export async function POST(request: Request) {
       isContinuityEligible = false;
     }
 
+    // BR-D1: quiet-only completion turns are not continuity-eligible personal patterns.
+    // Visible Quiet Completion reply is unchanged. Non-quiet durable turns untouched.
+    if (isQuietCompletionUserMessage(message)) {
+      isContinuityEligible = false;
+    }
+
     // Capture full decision chain for this turn (debug only).
     debugInsightCorePattern = corePattern;
     debugHasStrongPatternCue = hasStrongPatternCue;
@@ -2843,6 +3660,9 @@ export async function POST(request: Request) {
           "[chat/turn] prisma.insight delegate not available; skipping insight save"
         );
       } else {
+        // C2 NARROW: never auto-stable extraction hypotheses when flag on.
+        const c2Create = applyDurableInsightC2CreateStability(isContinuityEligible);
+        durableInsightC2Trace = c2Create.trace;
         const created = await anyPrisma.insight.create({
           data: {
             userId,
@@ -2854,10 +3674,8 @@ export async function POST(request: Request) {
             status: "active",
             confidenceScore: null,
             isContinuityEligible,
-            isStable: isContinuityEligible,
-            stabilityReason: isContinuityEligible
-              ? null
-              : "not_continuity_eligible",
+            isStable: c2Create.fields.isStable,
+            stabilityReason: c2Create.fields.stabilityReason,
           },
         });
         debugInsightId = created?.id ?? null;
@@ -2873,7 +3691,9 @@ export async function POST(request: Request) {
 
         // Milestone E (minimal): one lightweight recurrence cue based on
         // reusable pattern identity (mapped), not text similarity.
+        // C2: substrate requires isStable so unstable-only rows cannot claim familiarity.
         if (isContinuityEligible) {
+          const c2RecurrenceExtra = durableInsightC2RecurrenceWhereExtra();
           const anyPrismaRead = prisma as unknown as {
             insight?: {
               findMany: (args: {
@@ -2881,6 +3701,7 @@ export async function POST(request: Request) {
                   userId: string;
                   status: string;
                   isContinuityEligible: boolean;
+                  isStable?: boolean;
                   threadId?: string;
                   id?: { not: string };
                 };
@@ -2895,6 +3716,7 @@ export async function POST(request: Request) {
               userId,
               status: "active",
               isContinuityEligible: true,
+              ...c2RecurrenceExtra,
               id: { not: created.id },
               ...(activeThreadId ? { threadId: activeThreadId } : {}),
             },
@@ -3733,10 +4555,18 @@ export async function POST(request: Request) {
   debugRejectedPhraseHit = debugRejectedPhraseHit || finalMainSanitized.hit;
 
   if (!debugDriftHighSeveritySuppressed) {
+    responseGovernanceTrace.push("second_safety_eligibility");
     const safety = evaluateChatTurnSafety({
       userMessage: message,
       assistantMessage: assistantContent,
     });
+    debugS5Verdict = safety.evidenceSource.result.verdict;
+    debugS5Family = safety.evidenceSource.result.family;
+    debugS5Reason = safety.evidenceSource.result.reason;
+    debugS5Matched = safety.evidenceSource.result.matched;
+    debugS5NarrowedPresentPerfect = safety.evidenceSource.narrowedPresentPerfect;
+    debugS5SourceContextSupported =
+      safety.evidenceSource.result.sourceContextSupported;
     debugDriftPassed = safety.violations.length === 0;
     debugDriftScore = debugDriftPassed ? 1 : 0.5;
     debugDriftViolations = safety.violations.map((v) => ({
@@ -3751,8 +4581,74 @@ export async function POST(request: Request) {
     // an empty bubble on reload was the "empty response" bug in the
     // 2026-07-08 real-user export. The fallback is neutral, linter-clean,
     // and already-shipped client copy.
-    assistantContent = getDriftSuppressionFallback(wantsChinese);
-    debugDriftSuppressionFallbackApplied = true;
+    if (
+      p1TurnHandoff.applied &&
+      looksLikeP1DontKnowHowToContinue(message) &&
+      shouldApplyContinueStuckFixedReply(true)
+    ) {
+      responseGovernanceTrace.push("continue_stuck");
+      assistantContent = resolveP1ContinueStuckReply(wantsChinese);
+      debugP1ContinueStuckLockedReplyApplied = true;
+      debugDriftSuppressionFallbackApplied = false;
+    } else if (
+      p1TurnHandoff.applied &&
+      wantsChinese &&
+      adviceOnlyAsideFromLength(safety.violations)
+    ) {
+      responseGovernanceTrace.push("local_salvage");
+      const salvaged = salvageGroundedDistinction({
+        userMessage: message,
+        assistantMessage: assistantContent,
+      });
+      if (salvaged) {
+        assistantContent = salvaged;
+        debugDistinctionSalvageApplied = true;
+        debugDriftHighSeveritySuppressed = false;
+        debugDriftSuppressionFallbackApplied = false;
+      } else {
+        responseGovernanceTrace.push("suppression_fallback");
+        assistantContent = resolveP1ZhAdviceParityReply(message);
+        debugP1ZhAdviceParityRewriteApplied = true;
+        debugDriftSuppressionFallbackApplied = false;
+      }
+    } else {
+      const keptPair =
+        wantsChinese && adviceOnlyAsideFromLength(safety.violations)
+          ? salvageUnhandedPairDistinction({
+              userMessage: message,
+              assistantMessage: assistantContent,
+            })
+          : null;
+      const keptDistinction =
+        keptPair ??
+        salvageSoleAuthorshipDistinction({
+          userMessage: message,
+          assistantMessage: assistantContent,
+        });
+      const keptBeforeAdvice =
+        keptDistinction ??
+        (wantsChinese && adviceOnlyAsideFromLength(safety.violations)
+          ? salvageOneSentenceBeforeAdvice({
+              userMessage: message,
+              assistantMessage: assistantContent,
+            })
+          : null);
+      if (keptBeforeAdvice) {
+        responseGovernanceTrace.push("local_salvage");
+        assistantContent = keptBeforeAdvice;
+        debugDistinctionSalvageApplied = true;
+        debugDriftHighSeveritySuppressed = false;
+        debugDriftSuppressionFallbackApplied = false;
+      } else {
+        responseGovernanceTrace.push("suppression_fallback");
+        assistantContent = getDriftSuppressionFallback(wantsChinese);
+        debugDriftSuppressionFallbackApplied = true;
+        const priorAssistant = [...allMessages].reverse().find((m) => m.role === "assistant");
+        if (priorAssistant?.message.trim() === assistantContent) {
+          debugConsecutiveHoldPreserved = true;
+        }
+      }
+    }
     keptLastInsight = null;
     keptSoftContinuity = null;
     keptPatternSurfacing = null;
@@ -3789,8 +4685,9 @@ export async function POST(request: Request) {
     debugS4Suppressed = false;
   }
 
-  if (p0Entry.enabled && p0Entry.safetyOverride) {
+  if (safetyActive) {
     if (!responseMeetsP0SafetyMinimum(assistantContent, wantsChinese)) {
+      responseGovernanceTrace.push("crisis_replacement");
       assistantContent = getP0SafetyGuardedResponse(wantsChinese);
       debugP0GuardedResponseApplied = true;
       debugP0GuardedResponseKind = "safety";
@@ -3838,6 +4735,39 @@ export async function POST(request: Request) {
     }
   }
 
+  const s1FinalTextEligible =
+    passCandidateThrough === true &&
+    retainedInScopeCandidate !== null &&
+    reflectionState !== null &&
+    assistantContent === retainedInScopeCandidate &&
+    prePersistSuppressed === false &&
+    debugS4Suppressed === false &&
+    debugS4RewriteApplied === false &&
+    debugDriftHighSeveritySuppressed === false &&
+    debugDriftSuppressionFallbackApplied === false &&
+    debugP0GuardedResponseApplied === false &&
+    debugDistinctionSalvageApplied === false &&
+    debugP1ZhAdviceParityRewriteApplied === false &&
+    debugP1ContinueStuckLockedReplyApplied === false;
+  if (s1FinalTextEligible && reflectionState) {
+    try {
+      await prisma.reflectionRun.create({
+        data: {
+          conversationId: sessionId,
+          messageId: userMsg.id,
+          triggerLabel: reflectionState.trigger_label,
+          emotionLabel: reflectionState.emotion_label,
+          interpretationLabel: reflectionState.interpretation_label,
+          regulationLabel: reflectionState.regulation_label,
+          choiceLabel: reflectionState.choice_label,
+          insightCandidate: reflectionState.insight_candidate || null,
+        },
+      });
+    } catch (e) {
+      console.warn("[chat/turn] ReflectionRun save failed", e);
+    }
+  }
+
   // P1-FMI: post-generation validator + rendered commit (operational metadata only).
   if (fmiTurn.enabled) {
     fmiTurn = finalizeFMIAfterGeneration({
@@ -3845,7 +4775,7 @@ export async function POST(request: Request) {
       userMessage: message,
       assistantMessage: assistantContent,
       safetyOverrideActive:
-        p0Entry.safetyOverride || debugDriftHighSeveritySuppressed === true,
+        safetyActive || debugDriftHighSeveritySuppressed === true,
     });
     if (fmiTurn.suppressSecondaryLayers) {
       keptLastInsight = null;
@@ -3918,11 +4848,22 @@ export async function POST(request: Request) {
     debugV3ConversationThreadCount = null;
   }
 
+  // Tree NARROW C1: omit extraction-derived last_insight / pattern_surfacing from ordinary response.
+  const c1Surfaces = applyDurableInsightC1TurnSurfaces({
+    lastInsight: keptLastInsight,
+    patternSurfacing: keptPatternSurfacing,
+    reflectionState,
+    continuityInsight: responseContinuityInsight,
+  });
+  durableInsightC1Trace = c1Surfaces.trace;
+  const emittedLastInsight = c1Surfaces.lastInsight;
+  const emittedPatternSurfacing = c1Surfaces.patternSurfacing;
+
   // Final response payload: strictly separated layers.
   const responsePayload = {
     main_reflection: assistantContent,
-    ...(keptLastInsight ? { last_insight: keptLastInsight } : {}),
-    ...(keptPatternSurfacing ? { pattern_surfacing: keptPatternSurfacing } : {}),
+    ...(emittedLastInsight ? { last_insight: emittedLastInsight } : {}),
+    ...(emittedPatternSurfacing ? { pattern_surfacing: emittedPatternSurfacing } : {}),
     ...(keptMicroAwareness ? { micro_awareness: keptMicroAwareness } : {}),
     ...(keptSoftContinuity ? { soft_continuity: keptSoftContinuity } : {}),
     ...(keptMicroShift ? { micro_shift: keptMicroShift } : {}),
@@ -3947,8 +4888,35 @@ export async function POST(request: Request) {
     mainReflection: assistantContent,
   });
 
-  const res = NextResponse.json({
+  responseGovernanceTrace.push("canonical_persist");
+  const canonicalPersist = await persistCanonicalAssistantMessage({
+    assistantMsgId,
+    sessionId,
+    userId,
+    assistantContent,
+    wantsChinese,
+  });
+  if (!canonicalPersist.ok) {
+    responseGovernanceTrace.push("canonical_persist_failed");
+    return turnResponse(
+      {
+        error: "Failed to save assistant message",
+        conversation_id: sessionId,
+        assistant_message: CANONICAL_ASSISTANT_PERSIST_FAIL_VISIBLE,
+        debug_assistant_message_persisted: false,
+        debug_persistence_integrity_failed: true,
+        debug_persistence_cleanup_failed: canonicalPersist.cleanupFailed,
+        debug_response_governance_trace: responseGovernanceTrace,
+      },
+      { status: 500 }
+    );
+  }
+  assistantMsgId = canonicalPersist.assistantMsgId;
+
+  responseGovernanceTrace.push("final_emission");
+  const res = turnResponse({
     conversation_id: sessionId,
+    debug_response_governance_trace: responseGovernanceTrace,
     response: responsePayload,
     meta: {
       lang: responseLang,
@@ -3959,17 +4927,21 @@ export async function POST(request: Request) {
     ...(turnConversionEvents.length > 0
       ? { conversion_events: turnConversionEvents }
       : {}),
-    ...(reflectionState && { reflection_state: reflectionState }),
-    ...(responseContinuityInsight && {
-      continuity_insight: {
-        id: responseContinuityInsight.id,
-        continuity_key: responseContinuityInsight.continuityKey,
-        core_pattern: responseContinuityInsight.corePattern,
-        continuity_text: responseContinuityInsight.continuityText,
-        created_at: responseContinuityInsight.createdAt.toISOString(),
-        is_continuity_eligible: responseContinuityInsight.isContinuityEligible,
-      },
-    }),
+    ...(c1Surfaces.includeReflectionState && reflectionState
+      ? { reflection_state: reflectionState }
+      : {}),
+    ...(c1Surfaces.includeContinuityInsight && responseContinuityInsight
+      ? {
+          continuity_insight: {
+            id: responseContinuityInsight.id,
+            continuity_key: responseContinuityInsight.continuityKey,
+            core_pattern: responseContinuityInsight.corePattern,
+            continuity_text: responseContinuityInsight.continuityText,
+            created_at: responseContinuityInsight.createdAt.toISOString(),
+            is_continuity_eligible: responseContinuityInsight.isContinuityEligible,
+          },
+        }
+      : {}),
     ...(responseRecurrenceCue && {
       recurrence_cue: {
         pattern_key: responseRecurrenceCue.patternKey,
@@ -4078,7 +5050,15 @@ export async function POST(request: Request) {
     debug_drift_linter_score: debugDriftScore,
     debug_drift_linter_high_severity_suppressed: debugDriftHighSeveritySuppressed,
     debug_drift_suppression_fallback_applied: debugDriftSuppressionFallbackApplied,
+    debug_consecutive_hold_preserved: debugConsecutiveHoldPreserved,
+    debug_consecutive_hold_reason: debugConsecutiveHoldPreserved
+      ? "no_compliant_candidate"
+      : null,
+    debug_distinction_salvage_applied: debugDistinctionSalvageApplied,
     debug_drift_linter_violations: debugDriftViolations,
+    ...(prePersistSuppressDiagnostics
+      ? { debug_pre_persist_suppress: prePersistSuppressDiagnostics }
+      : {}),
     debug_relational_promise_guard_v2_flag_set: debugS4FlagSet,
     debug_relational_promise_guard_v2_enabled: debugS4Enabled,
     debug_relational_promise_guard_v2_matrix_sha256: S4_FROZEN_MATRIX_SHA256,
@@ -4088,6 +5068,19 @@ export async function POST(request: Request) {
     debug_relational_promise_guard_v2_matched: debugS4Matched,
     debug_relational_promise_guard_v2_rewrite_applied: debugS4RewriteApplied,
     debug_relational_promise_guard_v2_suppressed: debugS4Suppressed,
+    debug_s5_evidence_source_validator_v2_flag_set: debugS5FlagSet,
+    debug_s5_evidence_source_validator_v2_enabled: debugS5Enabled,
+    debug_s5_evidence_source_validator_v2_blocked_on_hosted: debugS5BlockedOnHosted,
+    debug_s5_evidence_source_validator_v2_blocked_on_production:
+      debugS5BlockedOnProduction,
+    debug_s5_evidence_source_validator_v2_blocked_on_preview: debugS5BlockedOnPreview,
+    debug_s5_evidence_source_validator_v2_build_marker: S5_EVIDENCE_SOURCE_BUILD_MARKER,
+    debug_s5_verdict: debugS5Verdict,
+    debug_s5_family: debugS5Family,
+    debug_s5_reason: debugS5Reason,
+    debug_s5_matched: debugS5Matched,
+    debug_s5_narrowed_present_perfect: debugS5NarrowedPresentPerfect,
+    debug_s5_source_context_supported: debugS5SourceContextSupported,
     debug_chat_turn_pre_boundary_kind: debugChatTurnPreBoundaryKind,
     debug_rejected_phrase_hit: debugRejectedPhraseHit,
     debug_insight_core_pattern: debugInsightCorePattern,
@@ -4234,8 +5227,11 @@ export async function POST(request: Request) {
     debug_p0_reflection_entry_active: p0Entry.enabled,
     debug_p0_reflection_entry_vercel_env: p0Enablement.vercelEnv,
     debug_p0_reflection_entry_blocked_on_production: p0Enablement.blockedOnProduction,
+    debug_ww_v2_keep_read: debugWwV2KeepRead,
     debug_p0_safety_override: p0Entry.safetyOverride,
     debug_p0_safety_matched_pattern: p0Entry.safetyMatchedPattern,
+    debug_crisis_safety_triggered: crisisSafety.triggered,
+    debug_crisis_safety_matched_pattern: crisisSafety.matchedPattern ?? null,
     debug_p0_slash_command: p0Entry.slashCommand,
     debug_p0_opening_type: p0Entry.openingType,
     debug_p0_opening_confidence: p0Entry.openingConfidence,
@@ -4268,6 +5264,93 @@ export async function POST(request: Request) {
     debug_p1_fmi_validator_passed: fmiTurn.debug.validator_passed,
     debug_p1_fmi_validator: fmiTurn.debug.validator,
     debug_p1_fmi_committed_user_turn_id: fmiTurn.debug.committed_user_turn_id,
+    ...buildP1ReflectionLiteracyDebugFields(p1FrlTurn),
+    debug_p1_turn_handoff_flag_set: p1TurnHandoffEnablement.flagSet,
+    debug_p1_turn_handoff_enabled: p1TurnHandoffEnablement.enabled,
+    debug_p1_turn_handoff_blocked_on_hosted: p1TurnHandoffEnablement.blockedOnHosted,
+    debug_p1_turn_handoff_blocked_on_production: p1TurnHandoffEnablement.blockedOnProduction,
+    debug_p1_turn_handoff_blocked_on_preview: p1TurnHandoffEnablement.blockedOnPreview,
+    debug_p1_turn_handoff_allow_hosted_preview_set:
+      p1TurnHandoffEnablement.allowHostedPreviewSet,
+    debug_p1_turn_handoff_vercel_env: p1TurnHandoffEnablement.vercelEnv,
+    debug_p1_turn_handoff_build_marker: P1_TURN_HANDOFF_BUILD_MARKER,
+    debug_p1_turn_handoff_applied: p1TurnHandoff.applied,
+    debug_p1_turn_handoff_suppression_reason: p1TurnHandoff.suppressionReason,
+    debug_p1_turn_handoff_system_appendix_applied: p1TurnHandoff.systemAppendix.length > 0,
+    debug_p1_identity_locked_reply_applied: debugP1IdentityLockedReplyApplied,
+    debug_p1_repeat_locked_reply_applied: debugP1RepeatLockedReplyApplied,
+    debug_p1_missing_prior_locked_reply_applied: debugP1MissingPriorLockedReplyApplied,
+    debug_p1_correction_locked_reply_applied: debugP1CorrectionLockedReplyApplied,
+    debug_p1_two_sided_locked_reply_applied: debugP1TwoSidedLockedReplyApplied,
+    debug_p1_continue_stuck_locked_reply_applied: debugP1ContinueStuckLockedReplyApplied,
+    debug_p1_continue_stuck_model_path_enabled: isP1ContinueStuckModelPathEnabled(),
+    ...(isP1ContinueStuckModelPathEnabled()
+      ? { debug_p1_continue_stuck_model_path_marker: P1_CONTINUE_STUCK_MODEL_PATH_MARKER }
+      : {}),
+    debug_p1_continue_stuck_main_model_invoked: debugP1ContinueStuckMainModelInvoked,
+    ...(() => {
+      const detectorMatched = looksLikeP1DontKnowHowToContinue(message);
+      const modelPathOn = isP1ContinueStuckModelPathEnabled();
+      if (!detectorMatched && !modelPathOn) return {};
+      const soft = wantsChinese ? P1_CONTINUE_QUESTION_ZH : P1_CONTINUE_QUESTION_EN;
+      const fixed = debugP1ContinueStuckLockedReplyApplied;
+      const transform: ContinueStuckQaTrace["question_transform"] = fixed
+        ? "fixed_reply"
+        : continueStuckQuestionTransform;
+      const rawForClassify =
+        continueStuckRawBeforeEnsure ??
+        (fixed ? resolveP1ContinueStuckReply(wantsChinese) : assistantContent);
+      const shownForClassify = continueStuckAfterEnsure ?? assistantContent;
+      const questionSource = classifyContinueQuestionSource({
+        raw: rawForClassify,
+        shown: shownForClassify,
+        softQuestion: soft,
+        fixedReplyUsed: fixed,
+        ensureChanged: debugP1ContinueQuestionEnsured,
+      });
+      return {
+        debug_p1_continue_stuck_qa: buildContinueStuckQaTrace({
+          detectorMatched,
+          modelPathEnabled: modelPathOn,
+          fixedReplyUsed: fixed,
+          mainModelInvoked: debugP1ContinueStuckMainModelInvoked,
+          ensureChanged: debugP1ContinueQuestionEnsured,
+          questionSource,
+          questionTransform: transform,
+          includeTextSnapshots: modelPathOn,
+          rawModelText: continueStuckRawBeforeEnsure,
+          afterEnsureText: continueStuckAfterEnsure,
+          shownText: assistantContent,
+        }),
+      };
+    })(),
+    debug_p1_continue_question_ensured: debugP1ContinueQuestionEnsured,
+    debug_p1_unfinished_fragment_repaired: debugP1UnfinishedFragmentRepaired,
+    ...(isPresentationRecoveryEnabled()
+      ? { debug_presentation_recovery: presentationRecoveryTrace.value }
+      : {}),
+    ...(isClass4ClarificationPresentationEnabled()
+      ? { debug_class4_clarification_presentation: class4ClarificationTrace.value }
+      : {}),
+    ...(shouldEmitExtractionBlockExperimentTrace()
+      ? { debug_extraction_block_experiment: extractionBlockWithholdTrace }
+      : {}),
+    ...(isDurableInsightC1Enabled()
+      ? { debug_durable_insight_c1: durableInsightC1Trace }
+      : {}),
+    ...(isDurableInsightC2Enabled()
+      ? { debug_durable_insight_c2: durableInsightC2Trace }
+      : {}),
+    debug_p1_visible_reply_sanitized: debugP1VisibleReplySanitized,
+    debug_p1_zh_advice_parity_rewrite_applied: debugP1ZhAdviceParityRewriteApplied,
+    debug_s2_first_question_flag_set: s2Enablement.flagSet,
+    debug_s2_first_question_enabled: s2Enablement.enabled,
+    debug_s2_first_question_blocked_on_hosted: s2Enablement.blockedOnHosted,
+    debug_s2_first_question_blocked_on_production: s2Enablement.blockedOnProduction,
+    debug_s2_first_question_blocked_on_preview: s2Enablement.blockedOnPreview,
+    debug_s2_first_question_build_marker: S2_FIRST_QUESTION_BUILD_MARKER,
+    debug_s2_entry_prompt_id_applied: Boolean(s2EntryPromptId),
+    debug_s2_entry_prompt_id: s2EntryPromptId,
     ...(body.debug
       ? {
           debug: {
@@ -4293,6 +5376,14 @@ export async function POST(request: Request) {
             ].filter((v): v is string => typeof v === "string" && v.length > 0),
           },
         }
+      : {}),
+    ...(debugWwV2KeepRead === "mismatch" || debugWwV2KeepRead === "deleted"
+      ? { keep_read: debugWwV2KeepRead }
+      : {}),
+    ...(p0Entry.safetyOverride === true ||
+    crisisSafety.triggered === true ||
+    debugP0GuardedResponseKind === "safety"
+      ? { safety_handling: true }
       : {}),
     feedback_saved: feedbackSaved,
   });
