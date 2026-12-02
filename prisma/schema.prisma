@@ -297,3 +297,50 @@ model MarketingConversionEvent {
   @@index([createdAt])
   @@map("marketing_conversion_events")
 }
+
+/// Wisewave 2.0 user-confirmed keep. Not chat continuity and not Insight.
+/// A draft row is not a saved line. deletedAt hides it from both lists.
+model WwV2Keep {
+  id          String    @id @default(cuid())
+  userId      String    @map("user_id")
+  kind        String
+  status      String
+  body        String    @db.Text
+  sourceText  String?   @map("source_text") @db.Text
+  createdAt   DateTime  @default(now()) @map("created_at")
+  confirmedAt DateTime? @map("confirmed_at")
+  deletedAt   DateTime? @map("deleted_at")
+
+  @@index([userId, status, kind])
+  @@map("ww_v2_keeps")
+}
+
+/// One reviewed Keep attached to one conversation.
+/// bodySha256 binds the exact text that is shown and sent.
+/// consumedAt ends that attachment. At most one unconsumed row per user and conversation.
+model WwV2KeepReadPermit {
+  id             String    @id
+  userId         String    @map("user_id")
+  conversationId String    @map("conversation_id")
+  keepId         String    @map("keep_id")
+  bodySha256     String    @map("body_sha256")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  consumedAt     DateTime? @map("consumed_at")
+
+  @@index([userId])
+  @@map("ww_v2_keep_read_permits")
+}
+
+/// Stage 2 or 3 access for Wisewave 2.0. Not the existing Subscription row.
+model WwV2StageGrant {
+  id             String   @id @default(cuid())
+  userId         String   @unique @map("user_id")
+  stage          Int
+  status         String   @default("active")
+  source         String
+  externalPlanId String?  @map("external_plan_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@map("ww_v2_stage_grants")
+}
