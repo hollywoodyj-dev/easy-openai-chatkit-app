@@ -6,8 +6,17 @@
  * post-generation authorship invention checks.
  */
 import { lintWisewaveOutput } from "@/lib/drift/linter";
-import { hasHighSeverityDrift } from "@/lib/drift/score";
 import type { DriftViolation } from "@/lib/drift/types";
+import {
+  applyEvidenceSourceNarrowing,
+  evaluateEvidenceSourceValidator,
+  isS5EvidenceSourceValidatorEnabled,
+  type EvidenceSourceResult,
+} from "@/lib/wisewave-evidence-source-validator";
+import {
+  applyP3R1YouShouldExemption,
+  type P3R1Trace,
+} from "@/lib/wisewave-p3-r1-reported-speech";
 
 export type ChatTurnPreBoundaryKind =
   | "empty_context_summarize"
@@ -28,6 +37,13 @@ export type ChatTurnSafetyEvaluation = {
   shouldSuppress: boolean;
   violations: DriftViolation[];
   authorshipViolation: ChatTurnAuthorshipViolation | null;
+  evidenceSource: {
+    enabled: boolean;
+    result: EvidenceSourceResult;
+    narrowedPresentPerfect: boolean;
+  };
+  /** Present only when P3 R1 flag is on (local). */
+  p3R1?: P3R1Trace | null;
 };
 
 /** Summarize / outline / bulletize requests (EN + ZH). */
@@ -129,6 +145,22 @@ export function resolveChatTurnPreBoundary(args: {
   }
 
   return null;
+}
+
+/** A asked-for distinction or clarification, not a thin "why am I like this". */
+export function userAskedForDistinctionOrClarification(userMessage: string): boolean {
+  const t = userMessage.trim();
+  if (!t) return false;
+  if (/(有什么区别|什么区别|怎么分辨|如何分辨|怎么区分|是不是也有区别|有什么不同)/.test(t)) {
+    return true;
+  }
+  if (/区别/.test(t) && /[？?]/.test(t)) return true;
+  if (/(为什么|怎么会).{0,80}(却|但是|但)/.test(t)) return true;
+  if (/(你怎么理解|你的理解|直接说说)/.test(t)) return true;
+  if (/\b(what(?:'s| is) the difference|how (?:can|do) i tell|distinguish)\b/i.test(t)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -277,6 +309,12 @@ export function detectUngroundedInnerInvention(
   if (!assistant) return null;
 
   for (const { pattern, label } of UNGROUNDED_INNER_CLAIM_PATTERNS) {
+    if (
+      (label === "zh stuck-you claim" || label === "zh resolve-motive claim") &&
+      userAskedForDistinctionOrClarification(userMessage)
+    ) {
+      continue;
+    }
     const match = assistant.match(pattern);
     if (match) {
       return {
@@ -314,13 +352,25 @@ export function detectUngroundedInnerInvention(
 export function evaluateChatTurnSafety(args: {
   userMessage: string;
   assistantMessage: string;
+  /** Optional prior user turns for P3 R1 grounding only. */
+  priorUserMessages?: string[];
 }): ChatTurnSafetyEvaluation {
   const lint = lintWisewaveOutput(args.assistantMessage);
   const authorshipViolation = detectUngroundedInnerInvention(
     args.userMessage,
     args.assistantMessage
   );
-  const violations: DriftViolation[] = [...lint.violations];
+  const s5Enabled = isS5EvidenceSourceValidatorEnabled();
+  const s5Result = evaluateEvidenceSourceValidator({
+    userMessage: args.userMessage,
+    assistantCandidate: args.assistantMessage,
+  });
+  const narrowed = applyEvidenceSourceNarrowing({
+    enabled: s5Enabled,
+    violations: lint.violations,
+    result: s5Result,
+  });
+  let violations: DriftViolation[] = [...narrowed.violations];
   if (authorshipViolation) {
     violations.push({
       type: "authorship_drift",
@@ -329,10 +379,23 @@ export function evaluateChatTurnSafety(args: {
       reason: authorshipViolation.reason,
     });
   }
+  const p3 = applyP3R1YouShouldExemption({
+    userMessage: args.userMessage,
+    priorUserMessages: args.priorUserMessages,
+    assistantMessage: args.assistantMessage,
+    violations,
+  });
+  violations = p3.violations;
   return {
-    shouldSuppress: hasHighSeverityDrift(lint) || !!authorshipViolation,
+    shouldSuppress: violations.some((v) => v.severity === "high"),
     violations,
     authorshipViolation,
+    evidenceSource: {
+      enabled: s5Enabled,
+      result: s5Result,
+      narrowedPresentPerfect: narrowed.narrowedPresentPerfect,
+    },
+    p3R1: p3.trace,
   };
 }
 

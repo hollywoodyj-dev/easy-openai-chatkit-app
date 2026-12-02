@@ -8,6 +8,7 @@ import {
   looksLikeSummarizeOrOutlineRequest,
   resolveChatTurnPreBoundary,
   userMessageHasReflectiveSubstance,
+  userAskedForDistinctionOrClarification,
 } from "@/lib/wisewave-chat-turn-boundary";
 
 describe("wisewave-chat-turn-boundary", () => {
@@ -176,6 +177,18 @@ describe("wisewave-chat-turn-boundary", () => {
           assistantMessage: M55_26_NEW_LIVE,
         }).shouldSuppress
       ).toBe(true);
+    });
+
+    it("does not treat 弄明白 or 卡住你的 as invention on a distinction ask", () => {
+      const ask = "旧情绪反应和当下真实的问题，有什么区别？";
+      expect(userAskedForDistinctionOrClarification(ask)).toBe(true);
+      expect(userAskedForDistinctionOrClarification("为什么我这样？")).toBe(false);
+      expect(
+        detectUngroundedInnerInvention(ask, "这里要弄明白的是两层没有叠在一起。")
+      ).toBeNull();
+      expect(
+        detectUngroundedInnerInvention("我一直回到这个时刻。", "卡住你的，是那个时刻。")?.kind
+      ).toBe("ungrounded_inner_invention");
     });
 
     it("M55-28 replacement pressure/clarity claim is treated as ungrounded invention", () => {
