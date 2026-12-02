@@ -7,6 +7,15 @@ export const SESSION_COOKIE_MAX_AGE = 60 * 60 * 24 * 30; // 30 days
  * Resolve chat user identity: Bearer token -> User.id; else cookie or generated anonymous id.
  * Used for create-session and chat messages API (persist anonymous users via cookie).
  */
+/** Keep routes only. A missing or invalid bearer is not a cookie session. */
+export function trustedUserIdFromBearer(request: Request): string | null {
+  const authHeader = request.headers.get("authorization") ?? "";
+  if (!authHeader.toLowerCase().startsWith("bearer ")) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  return verifyUserToken(token);
+}
+
 export async function resolveChatUserId(request: Request): Promise<{
   userId: string;
   sessionCookie: string | null;

@@ -13,3 +13,17 @@ export function getDriftSuppressionFallback(wantsChinese: boolean): string {
     ? "有些东西似乎还在这里。你可以一句一句慢慢说。"
     : "Something here still feels present. You can stay with it one line at a time.";
 }
+
+/**
+ * Advice remains suppressed. A medium length note does not turn that into the
+ * long holding line. Any other high-severity hit still does.
+ */
+export function adviceOnlyAsideFromLength(
+  violations: readonly { type: string; severity: string }[]
+): boolean {
+  const high = violations.filter((v) => v.severity === "high");
+  if (high.length === 0 || !high.every((v) => v.type === "advice_drift")) return false;
+  return violations.every(
+    (v) => v.type === "advice_drift" || (v.type === "over_presence_drift" && v.severity !== "high")
+  );
+}
