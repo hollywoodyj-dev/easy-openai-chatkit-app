@@ -187,7 +187,7 @@ describe.runIf(enabled)("RC isolated Real-DB (DB-01..DB-06)", () => {
       `;
     } catch (error) {
       secondInsertFailed = true;
-      expect(String(error)).toMatch(/unique|duplicate/i);
+      expect(String(error)).toMatch(/unique|duplicate|23505|already exists/i);
     }
     expect(secondInsertFailed).toBe(true);
 
