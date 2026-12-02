@@ -1,4 +1,4 @@
-# WISEWAVE — RC-C4 Compile Closure · Clean-SHA Report v1.0
+﻿# WISEWAVE — RC-C4 Compile Closure · Clean-SHA Report v1.0
 
 **Date:** 2026-12-03  
 **From:** Nova  
@@ -40,7 +40,7 @@ Green build ≠ Hosted Preview readiness
 | Worktree | `c:\github\chatkit\easy-openai-chatkit-app-rc-flags-off` |
 | C4 | `700a9182b9a8f8b0c94511ae5f7120a2088ba3e7` |
 | C5 (compile tip before docs) | `2743b893ae50a05a44415db45a4769ea87cebbf9` |
-| Docs tip (this filing + DB package) | *(set after docs commit)* |
+| Docs tip (this filing + DB package) | 28546674ac095d3b3e47556807cbdc45b8d549da |
 | Base freeze | `32f00807621c17657b2ae03e0d8d54a4c48c4616` |
 
 ---
@@ -158,3 +158,4 @@ Attempted local `npm install` in worktree (to replace junction) hit **ENOSPC**. 
 **Next:** DB readiness package → isolated DB validation letter.
 
 **END — RC-C4 Compile Closure Clean-SHA Report v1.0**
+
